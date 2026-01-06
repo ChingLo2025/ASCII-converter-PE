@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSV → ASC（tab 分隔）</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Noto Sans", "PingFang TC", "Microsoft JhengHei", sans-serif; margin: 24px; }
+    .wrap { max-width: 920px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+    .card { border: 1px solid rgba(127,127,127,.35); border-radius: 12px; padding: 16px; margin: 12px 0; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display: block; font-size: 13px; margin-bottom: 6px; opacity: .9; }
+    input[type="text"], input[type="file"], button, textarea {
+      width: 100%; box-sizing: border-box; border-radius: 10px;
+      border: 1px solid rgba(127,127,127,.35);
+      padding: 10px 12px; font-size: 14px;
+      background: transparent;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .small { font-size: 12px; opacity: .85; line-height: 1.5; }
+    .ok { color: #1f8a3b; }
+    .bad { color: #c23b22; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    a { text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>CSV → ASC（tab 分隔、X 整數化、線性內插、X 由大到小）</h1>
+
+    <div class="card">
+      <div class="row">
+        <div>
+          <label>1) 上傳 CSV（前兩欄視為 X、Y；非數字列會自動跳過）</label>
+          <input id="file" type="file" accept=".csv,text/csv" />
+          <div class="small" style="margin-top:8px;">
+            會自動偵測分隔符號（逗號 / 分號 / Tab）。
+          </div>
+        </div>
+        <div>
+          <label>2) 輸出檔名（不含副檔名，預設沿用輸入檔名）</label>
+          <input id="outname" type="text" placeholder="例如：sample_converted" />
+          <div class="small" style="margin-top:8px;">
+            下載的檔名會是 <span class="mono">&lt;檔名&gt;.ASC</span>，且第一行標頭也會寫同樣的檔名。
+          </div>
+        </div>
+      </div>
+
+      <div class="actions" style="margin-top:14px;">
+        <button id="convert" disabled>轉換並產生下載</button>
+        <a id="download" style="display:none" class="mono">下載 .ASC</a>
+        <span id="status" class="small"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="small">
+        <div><b>規則（依你的需求硬寫死）</b></div>
+        <ol>
+          <li>新 X：<span class="mono">Xmax = floor(原 maxX)</span>、<span class="mono">Xmin = ceil(原 minX)</span>，步長 1，並以 X 由大到小輸出。</li>
+          <li>新 Y：以原始資料中「包住該 X 的最近兩點」做直線內插（若剛好命中原始 X，直接取原 Y）。</li>
+          <li>輸出格式：標頭固定 + <span class="mono">#DATA</span> 後每行 <span class="mono">X\tY</span>（tab 分隔），小數固定 6 位。</li>
+        </ol>
+      </div>
+      <label style="margin-top:10px;">輸出預覽（前 25 行）</label>
+      <textarea id="preview" class="mono" rows="12" readonly></textarea>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const fileEl = $("file");
+  const outEl = $("outname");
+  const btn = $("convert");
+  const dl = $("download");
+  const status = $("status");
+  const preview = $("preview");
+
+  let lastText = "";
+  let lastFilenameBase = "";
+  let lastBlobUrl = null;
+
+  function setStatus(msg, ok = true) {
+    status.textContent = msg;
+    status.className = "small " + (ok ? "ok" : "bad");
+  }
+
+  function guessDelimiter(lines) {
+    const candidates = [',', ';', '\t'];
+    const sample = lines.filter(l => l.trim() !== "").slice(0, 20);
+    const score = (delim) => {
+      let total = 0;
+      for (const l of sample) total += l.split(delim).length;
+      return total;
+    };
+    let best = candidates[0];
+    let bestScore = -Infinity;
+    for (const d of candidates) {
+      const s = score(d);
+      if (s > bestScore) { bestScore = s; best = d; }
+    }
+    return best;
+  }
+
+  function parseXY(text) {
+    const normalized = text.replace(/^\uFEFF/, "");
+    const lines = normalized.split(/\r\n|\n|\r/);
+    const delim = guessDelimiter(lines);
+
+    const xs = [];
+    const ys = [];
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      const parts = line.split(delim);
+      if (parts.length < 2) continue;
+      const xStr = parts[0].trim().replace(/^"|"$/g, "");
+      const yStr = parts[1].trim().replace(/^"|"$/g, "");
+      const x = Number.parseFloat(xStr);
+      const y = Number.parseFloat(yStr);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      xs.push(x);
+      ys.push(y);
+    }
+
+    if (xs.length < 2) {
+      throw new Error("找不到足夠的數值資料（至少需要兩點）。請確認 CSV 前兩欄是數字 X、Y。");
+    }
+
+    // sort by x ascending, and de-duplicate identical x (keep last)
+    const pairs = xs.map((x, i) => [x, ys[i]]).sort((a, b) => a[0] - b[0]);
+    const xArr = [];
+    const yArr = [];
+    for (const [x, y] of pairs) {
+      if (xArr.length && x === xArr[xArr.length - 1]) {
+        yArr[yArr.length - 1] = y;
+      } else {
+        xArr.push(x);
+        yArr.push(y);
+      }
+    }
+
+    return { xArr, yArr, delim };
+  }
+
+  function lowerBound(arr, x) {
+    let lo = 0, hi = arr.length; // [lo, hi)
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function interpLinear(xArr, yArr, x) {
+    const n = xArr.length;
+    const i = lowerBound(xArr, x);
+
+    // exact hit
+    if (i < n && xArr[i] === x) return yArr[i];
+
+    let x0, x1, y0, y1;
+    if (i === 0) {
+      x0 = xArr[0]; x1 = xArr[1];
+      y0 = yArr[0]; y1 = yArr[1];
+    } else if (i === n) {
+      x0 = xArr[n - 2]; x1 = xArr[n - 1];
+      y0 = yArr[n - 2]; y1 = yArr[n - 1];
+    } else {
+      x0 = xArr[i - 1]; x1 = xArr[i];
+      y0 = yArr[i - 1]; y1 = yArr[i];
+    }
+
+    if (x1 === x0) return y0;
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+  }
+
+  function buildAsc(outputBaseName, xArr, yArr) {
+    // avoid spreading large arrays into Math.min/Math.max
+    let minX = xArr[0], maxX = xArr[0];
+    for (let i = 1; i < xArr.length; i++) {
+      const v = xArr[i];
+      if (v < minX) minX = v;
+      if (v > maxX) maxX = v;
+    }
+    const outXmin = Math.ceil(minX);
+    const outXmax = Math.floor(maxX);
+
+    if (outXmax < outXmin) {
+      throw new Error(`X 範圍不合理：ceil(minX)=${outXmin} > floor(maxX)=${outXmax}`);
+    }
+
+    const dataLines = [];
+    let yMin = Infinity, yMax = -Infinity;
+    for (let xi = outXmax; xi >= outXmin; xi--) {
+      const yi = interpLinear(xArr, yArr, xi);
+      if (yi < yMin) yMin = yi;
+      if (yi > yMax) yMax = yi;
+      dataLines.push(`${xi.toFixed(6)}\t${yi.toFixed(6)}`);
+    }
+
+    // Header template: we still follow your structure, but auto-fill
+    // point count and Y max/min to avoid downstream import issues.
+    // PerkinElmer Spectrum ASCII header prefix (user specified)
+    // Keep spacing as-is; some importers are picky.
+    const headerLines = [
+      `PE IR       SUBTECH     SPECTRUM    ASCII       PEDS        4.00        `,
+      `   -1`,
+      `${outputBaseName}.ASC`,
+      `${outXmin}`,
+      `#HDR`,
+      `-1`,
+      `-1`,
+      `#GR`,
+      `cm-1`,
+      `%T`,
+      `1.0`,
+      `0.0`,
+      `${outXmax}`,
+      `-1.000000`,
+      `${dataLines.length}`,
+      `8`,
+      `${yMax.toFixed(6)}`,
+      `${yMin.toFixed(6)}`,
+      `#DATA`
+    ];
+
+    const text = headerLines.join("\n") + "\n" + dataLines.join("\n") + "\n";
+
+    return { text, minX, maxX, outXmin, outXmax, outCount: dataLines.length, yMin, yMax };
+  }
+
+  function updatePreview(text) {
+    const lines = text.split(/\r\n|\n|\r/).slice(0, 25);
+    preview.value = lines.join("\n");
+  }
+
+  fileEl.addEventListener("change", async () => {
+    dl.style.display = "none";
+    btn.disabled = true;
+    preview.value = "";
+    setStatus("", true);
+
+    const f = fileEl.files?.[0];
+    if (!f) return;
+
+    lastFilenameBase = f.name.replace(/\.[^.]+$/, "");
+    if (!outEl.value.trim()) outEl.value = lastFilenameBase;
+
+    try {
+      lastText = await f.text();
+      const { xArr, yArr, delim } = parseXY(lastText);
+      let minX = xArr[0], maxX = xArr[0];
+      for (let i = 1; i < xArr.length; i++) {
+        const v = xArr[i];
+        if (v < minX) minX = v;
+        if (v > maxX) maxX = v;
+      }
+      const outXmin = Math.ceil(minX);
+      const outXmax = Math.floor(maxX);
+      btn.disabled = false;
+      setStatus(`讀入成功：${xArr.length} 點（分隔符號：${delim === '\t' ? 'Tab' : delim}）｜原 X 範圍 ${minX} ~ ${maxX}｜新 X 範圍 ${outXmin} ~ ${outXmax}`, true);
+    } catch (e) {
+      setStatus(e?.message || String(e), false);
+    }
+  });
+
+  btn.addEventListener("click", () => {
+    dl.style.display = "none";
+    if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+
+    const f = fileEl.files?.[0];
+    if (!f) return;
+
+    try {
+      const outputBase = (outEl.value.trim() || lastFilenameBase || "output").replace(/[\\/:*?"<>|]+/g, "_");
+      const { xArr, yArr } = parseXY(lastText);
+      const result = buildAsc(outputBase, xArr, yArr);
+
+      const blob = new Blob([result.text], { type: "text/plain;charset=utf-8" });
+      lastBlobUrl = URL.createObjectURL(blob);
+
+      dl.href = lastBlobUrl;
+      dl.download = `${outputBase}.ASC`;
+      dl.textContent = `下載 ${outputBase}.ASC`;
+      dl.style.display = "inline-block";
+
+      setStatus(`完成：輸出 ${result.outCount} 點｜新 X 範圍 ${result.outXmin} ~ ${result.outXmax}（step=1, 由大到小）`, true);
+      updatePreview(result.text);
+
+    } catch (e) {
+      setStatus(e?.message || String(e), false);
+      preview.value = "";
+    }
+  });
+})();
+</script>
+</body>
+</html>
